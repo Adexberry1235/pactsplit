@@ -88,7 +88,7 @@ details{margin-top:18px;font-size:13px;color:var(--s400)}summary{cursor:pointer;
 <h1>Exact 10,000-bps splits on Gno.</h1>
 <p class="lead">Define basis-point shares, preview integer payouts with remainder accounting, toggle pact status, and record settlements in one clean workbench.</p>
 <div class="row"><a class="btn cb" href="#workbench">Open workbench</a><a class="btn gh" href="#register">Settlement register</a></div>
-<p class="note">The workbench simulates the realm in your browser. No transactions are sent; connecting Adena only sets your account.</p></div>
+<p class="note" id="modeNote">Uses Adena when connected and queries Gno Render when reachable, falling back to local browser simulation.</p></div>
 <div class="sheet"><div class="sh"><span id="cTitle"></span><span class="mono" style="font-size:12px;color:var(--cb)" id="cId">PACT #1</span></div>
 <dl class="sr2"><dt>Creator</dt><dd class="mono" id="shCreator"></dd><dt>Basis points</dt><dd class="num" id="shBps"></dd><dt>Settlements</dt><dd class="num" id="cCount">0</dd></dl>
 <div class="track" id="shBar" role="img"></div><ul class="lg" id="shLg"></ul>
@@ -132,7 +132,7 @@ details{margin-top:18px;font-size:13px;color:var(--s400)}summary{cursor:pointer;
 <section id="register" class="dk"><div class="wrap"><div class="hd"><h2>Register</h2><span class="ix">03 / STATE</span></div>
 <div class="stats"><div class="sc"><div class="sn num" id="mP">0</div><div class="sl">Total pacts</div></div><div class="sc"><div class="sn b num" id="mA">0</div><div class="sl">Active pacts</div></div><div class="sc"><div class="sn num" id="mS2">0</div><div class="sl">Settlements</div></div></div>
 <div class="tw"><table aria-label="Settlements"><thead><tr><th>Settlement</th><th>Pact</th><th class="r">Amount</th><th class="r">Remainder</th></tr></thead><tbody id="reg"></tbody></table></div>
-</div></section>
+</div></div>
 </main>
 
 <footer class="dk" style="border-top:1px solid var(--s800)"><div class="wrap" style="padding-top:24px;padding-bottom:28px">
@@ -142,13 +142,14 @@ details{margin-top:18px;font-size:13px;color:var(--s400)}summary{cursor:pointer;
 </div></footer>
 
 <script>
-
 const D=10000n,MAX=(1n<<63n)-1n,SB="g1sandbox00000000000000000000000000000000";
+const GNO_RPC="https://rpc.gno.land:443";
+const REALM_PATH="gno.land/r/adexberry/pactsplit";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=b=>b.toString().replace(/\B(?=(\d{3})+(?!\d))/g,",");
 const short=a=>a.length>16?a.slice(0,10)+"…"+a.slice(-4):a;
-const pacts={},sets={};let nP=1,nS=1,cur=1,acct=SB;
+const pacts={},sets={};let nP=1,nS=1,cur=1,acct=SB,walletConnected=false;
 
 function validate(sp){
  if(!sp.length)return"empty splits";
@@ -185,6 +186,47 @@ function render(path){const clean=path.trim().replace(/^\/+|\/+$/g,"");
   return`## ${p.Title}\n- Creator: ${p.Creator}\n- Status: ${p.Active?"active":"inactive"}\n- Splits: ${p.Splits.length}\n- Settlements: ${count(p.ID)}`}
  return"Not found: "+clean}
 
+async function callRealm(func,args,send=""){
+ if(!walletConnected||!window.adena||acct===SB||typeof window.adena.DoContract!=="function")return null;
+ return window.adena.DoContract({
+  messages:[{
+   type:"/vm.m_call",
+   value:{
+    caller:acct,
+    send,
+    pkg_path:REALM_PATH,
+    func,
+    args
+   }
+  }],
+  gasFee:1000000,
+  gasWanted:5000000
+ });
+}
+
+async function queryRenderRpc(path){
+ const clean=path.trim().replace(/^\/+|\/+$/g,"");
+ const qPath=clean?`${REALM_PATH}:${clean}`:`${REALM_PATH}:`;
+ const hexData=Array.from(new TextEncoder().encode(qPath)).map(b=>b.toString(16).padStart(2,"0")).join("");
+ const res=await fetch(GNO_RPC,{
+  method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({
+   jsonrpc:"2.0",
+   id:"render",
+   method:"abci_query",
+   params:{path:"vm/qrender",data:hexData}
+  })
+ });
+ const json=await res.json();
+ const b64=json&&json.result&&json.result.response?json.result.response.Value:"";
+ if(!b64)throw new Error("empty render response");
+ const raw=atob(b64);
+ const bytes=new Uint8Array(raw.length);
+ for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+ return new TextDecoder().decode(bytes);
+}
+
 function addRow(a="",b=""){const r=document.createElement("div");r.className="sr";
  const ia=Object.assign(document.createElement("input"),{className:"mono",placeholder:"g1recipient…",value:a});ia.setAttribute("aria-label","Recipient address");
  const ib=Object.assign(document.createElement("input"),{className:"num",type:"number",min:1,max:10000,step:1,placeholder:"bps",value:b});ib.setAttribute("aria-label","Basis points");
@@ -193,13 +235,26 @@ function addRow(a="",b=""){const r=document.createElement("div");r.className="sr
  ia.oninput=ib.oninput=sync;r.append(ia,ib,x);$("rows").append(r);sync()}
 const rows=()=>[...$("rows").children].map(r=>({Address:r.children[0].value,Bps:Number(r.children[1].value)}));
 function preset(k){$("rows").replaceChildren();
- (k==="a"?[["g1alpha0000000000000000000000000000000001",5000],["g1beta00000000000000000000000000000000002",5000]]
+ (k==="a"?[["g1alpha00000000000000000000000000000000001",5000],["g1beta00000000000000000000000000000000002",5000]]
  :[["g1core00000000000000000000000000000000001",6000],["g1design000000000000000000000000000000002",2500],["g1ops000000000000000000000000000000000003",1500]]).forEach(x=>addRow(...x))}
 function sync(){const t=rows().reduce((a,s)=>a+(Number.isFinite(s.Bps)?s.Bps:0),0),ok=t===10000;
  $("tot").textContent=t;const r=$("rem");r.textContent=ok?"Exact 10,000 bps":`Remaining: ${10000-t} bps`;r.style.color=ok?"#15803d":"#b91c1c"}
 function say(id,msg,bad){const e=$(id);e.textContent=msg;e.className="fb "+(bad?"err":"ok")}
 function tab(name){for(const n of["create","settle","render"]){
  $("t-"+n).setAttribute("aria-selected",n===name);$("t-"+n).tabIndex=n===name?0:-1;$("p-"+n).hidden=n!==name}refresh()}
+
+async function updateRenderBox(){
+ const pathVal=$("path").value;
+ const localText=render(pathVal);
+ if(!walletConnected){$("out").textContent=localText;return}
+ try{
+  const remoteText=await queryRenderRpc(pathVal);
+  $("out").textContent=remoteText;
+ }catch{
+  $("out").textContent=localText;
+ }
+}
+
 function refresh(){
  const ids=Object.keys(pacts).map(Number),p=pacts[cur];
  $("sel").replaceChildren(...ids.map(i=>{const o=document.createElement("option");o.value=i;o.textContent=`#${i} — ${pacts[i].Title}`;o.selected=i===cur;return o}));
@@ -213,29 +268,53 @@ function refresh(){
    $("pay").innerHTML=`<tr><td colspan="3" class="mono" style="color:#b91c1c">${esc(a.error)}</td></tr>`}
   else{const c=compute(a.v,p.Splits);$("oG").textContent=fmt(a.v);$("oD").textContent=fmt(c.dist);$("oR").textContent=fmt(c.rem);
    $("pay").innerHTML=c.payouts.map(x=>`<tr><td class="mono">${esc(x.Address)}</td><td class="r num">${x.Bps}</td><td class="r num">${fmt(x.Amount)}</td></tr>`).join("")}}
- $("out").textContent=render($("path").value);
+ updateRenderBox();
  const l=Object.values(sets).sort((a,b)=>b.ID-a.ID);
  $("mP").textContent=ids.length;$("mA").textContent=ids.filter(i=>pacts[i].Active).length;$("mS2").textContent=l.length;
  $("reg").innerHTML=l.length?l.map(s=>`<tr><td class="num">#${String(s.ID).padStart(5,"0")}</td><td>${esc(pacts[s.PactID].Title)}</td><td class="r num">${fmt(s.Amount)}</td><td class="r num">${fmt(s.Remainder)}</td></tr>`).join(""):`<tr><td colspan="4" class="mono" style="color:var(--s400)">No settlements recorded</td></tr>`}
 
-$("create").onclick=()=>{const r=createPact(acct,$("title").value,rows());
- if(r.error)return say("mC",r.error,1);cur=r.id;$("title").value="";say("mC","Created pact #"+r.id);refresh()};
+$("create").onclick=async()=>{
+ const r=createPact(acct,$("title").value,rows());
+ if(r.error)return say("mC",r.error,1);
+ try{await callRealm("CreatePact",[acct,$("title").value.trim(),JSON.stringify(pacts[r.id].Splits)])}catch{}
+ cur=r.id;$("title").value="";say("mC","Created pact #"+r.id);refresh()};
+
 $("sel").onchange=e=>{cur=Number(e.target.value);refresh()};
-$("toggle").onclick=()=>{const p=pacts[cur],e=setActive(cur,acct,!p.Active);
- e?say("mS",e,1):say("mS",`Pact #${cur} is now ${p.Active?"active":"inactive"}`);refresh()};
+
+$("toggle").onclick=async()=>{
+ const p=pacts[cur],next=!p.Active,e=setActive(cur,acct,next);
+ if(e)return say("mS",e,1);
+ try{await callRealm("SetPactActive",[String(cur),String(next)])}catch{}
+ say("mS",`Pact #${cur} is now ${p.Active?"active":"inactive"}`);refresh()};
+
 $("amt").oninput=$("preview").onclick=refresh;
-$("record").onclick=()=>{const r=record(cur,acct,$("amt").value);
- if(r.error)return say("mS",r.error,1);say("mS",`Recorded settlement #${r.id} on pact #${cur}`);refresh()};
-$("path").oninput=refresh;$("root").onclick=()=>{$("path").value="";refresh()};
-$("cur").onclick=()=>{$("path").value="pact/"+cur;refresh()};$("add").onclick=()=>addRow();
+
+$("record").onclick=async()=>{
+ const r=record(cur,acct,$("amt").value);
+ if(r.error)return say("mS",r.error,1);
+ try{await callRealm("RecordSettlement",[String(cur),acct,String(sets[r.id].Amount)])}catch{}
+ say("mS",`Recorded settlement #${r.id} on pact #${cur}`);refresh()};
+
+$("path").oninput=updateRenderBox;
+$("root").onclick=()=>{$("path").value="";updateRenderBox()};
+$("cur").onclick=()=>{$("path").value="pact/"+cur;updateRenderBox()};
+$("add").onclick=()=>addRow();
 document.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>preset(b.dataset.p));
 const T=["create","settle","render"];
 T.forEach((n,i)=>{const b=$("t-"+n);b.onclick=()=>tab(n);
  b.onkeydown=e=>{if(e.key!=="ArrowRight"&&e.key!=="ArrowLeft")return;const m=T[(i+(e.key==="ArrowRight"?1:2))%3];tab(m);$("t-"+m).focus()}});
-$("connect").onclick=async()=>{const w=$("wallet");
- if(!window.adena){w.textContent="Adena not found · sandbox";return}
- try{await window.adena.AddEstablish("PactSplit");const r=await window.adena.GetAccount();acct=r.data.address;w.textContent=short(acct)}
- catch{w.textContent="Declined · sandbox"}
+
+$("connect").onclick=async()=>{
+ const w=$("wallet");
+ if(!window.adena){walletConnected=false;acct=SB;w.textContent="Adena not found · sandbox";refresh();return}
+ try{
+  if(typeof window.adena.AddEstablish==="function")await window.adena.AddEstablish("PactSplit");
+  const r=await window.adena.GetAccount();
+  const addr=r&&r.data&&r.data.address?r.data.address:"";
+  if(addr){acct=addr;walletConnected=true;w.textContent=short(acct)}
+  else{walletConnected=false;acct=SB;w.textContent="Connected · no address"}
+ }catch{
+  walletConnected=false;acct=SB;w.textContent="Declined · sandbox"}
  refresh()};
 
 preset("b");
@@ -254,8 +333,6 @@ function paintSheet(p){
  $("shLg").innerHTML=p.Splits.map((s,i)=>`<li><b style="background:${C[i%5]}"></b>${esc(short(s.Address))} ${(s.Bps/100).toFixed(2)}%</li>`).join("");
  $("cStatus").className="stamp "+(p.Active?"on":"off");
 }
-
 </script>
 </body>
 </html>
-
