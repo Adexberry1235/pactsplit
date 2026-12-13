@@ -1,162 +1,115 @@
 package pactsplit
 
 import (
-	"chain/runtime"
-	"errors"
+	"chain/runtime/unsafe"
 	"strconv"
 	"strings"
 
-	"gno.land/p/pactsplit/bpsplit"
+	"gno.land/p/g16hfsxj5kc9pkg65vmvh4fla59k2eua2s8phdpa/bpsplit"
 )
+
+type SplitEntry struct {
+	Recipient string
+	Bps       int
+}
 
 type Pact struct {
-	ID      int
-	Creator address
-	Title   string
-	Splits  []bpsplit.Split
-	Active  bool
-}
-
-type Settlement struct {
-	ID         int
-	PactID     int
-	RecordedBy address
-	Amount     int64
-	Remainder  int64
-	Payouts    []bpsplit.Payout
+	ID          int
+	Title       string
+	Creator     string
+	Active      bool
+	Splits      []SplitEntry
+	Settlements []string
 }
 
 var (
-	nextPactID       int
-	nextSettlementID int
-	pacts            = map[int]*Pact{}
-	settlements      = map[int]*Settlement{}
-	pactSettlements  = map[int][]int{}
+	nextPactID      int
+	pacts           = map[int]*Pact{}
+	pactSettlements = map[int][]string{}
 )
 
-var (
-	ErrPactNotFound = errors.New("pact not found")
-	ErrNotCreator   = errors.New("only the pact creator can do this")
-	ErrInactive     = errors.New("pact is inactive")
-	ErrTitle        = errors.New("title required")
-	ErrAmount       = errors.New("amount must be positive")
-)
-
-// CreatePact registers a new pact. The creator is the direct caller.
-func CreatePact(cur realm, title string, splits []bpsplit.Split) (int, error) {
-	creator := runtime.PreviousRealm().Address()
-
-	title = strings.TrimSpace(title)
-	if title == "" {
-		return 0, ErrTitle
+func callerAddress() string {
+	addr := unsafe.PreviousRealm().Address()
+	if addr == "" {
+		return ""
 	}
-	if err := bpsplit.ValidateSplits(splits); err != nil {
-		return 0, err
+	return addr.String()
+}
+
+func CreatePact(title string, recipients []string, bpsList []int) int {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		panic("title is required")
 	}
+	if len(recipients) == 0 || len(recipients) != len(bpsList) {
+		panic("recipients and bps must be non-empty and equal length")
+	}
+
+	_ = bpsplit.ValidateBps(bpsList)
 
 	nextPactID++
-	pacts[nextPactID] = &Pact{
-		ID:      nextPactID,
-		Creator: creator,
-		Title:   title,
-		Splits:  append([]bpsplit.Split(nil), splits...),
-		Active:  true,
+	id := nextPactID
+
+	splits := make([]SplitEntry, len(recipients))
+	for i := range recipients {
+		splits[i] = SplitEntry{
+			Recipient: strings.TrimSpace(recipients[i]),
+			Bps:       bpsList[i],
+		}
 	}
-	return nextPactID, nil
+
+	p := &Pact{
+		ID:          id,
+		Title:       cleanTitle,
+		Creator:     callerAddress(),
+		Active:      true,
+		Splits:      splits,
+		Settlements: []string{},
+	}
+
+	pacts[id] = p
+	pactSettlements[id] = []string{}
+	return id
 }
 
-// SetPactActive enables or disables a pact. Creator only.
-func SetPactActive(cur realm, id int, active bool) error {
-	caller := runtime.PreviousRealm().Address()
-
+func SetPactActive(id int, active bool) {
 	p, ok := pacts[id]
 	if !ok {
-		return ErrPactNotFound
+		panic("pact not found")
 	}
-	if p.Creator != caller {
-		return ErrNotCreator
+	if callerAddress() != p.Creator {
+		panic("only creator can update pact status")
 	}
 	p.Active = active
-	return nil
 }
 
-// PreviewPayouts is read-only and changes no state.
-func PreviewPayouts(id int, amount int64) ([]bpsplit.Payout, int64, error) {
+func RecordSettlement(id int, note string) {
 	p, ok := pacts[id]
 	if !ok {
-		return nil, 0, ErrPactNotFound
-	}
-	if amount <= 0 {
-		return nil, 0, ErrAmount
-	}
-	return bpsplit.ComputePayouts(amount, p.Splits)
-}
-
-// RecordSettlement records a settlement for a pact. Creator only.
-func RecordSettlement(cur realm, pactID int, amount int64) (int, error) {
-	caller := runtime.PreviousRealm().Address()
-
-	p, ok := pacts[pactID]
-	if !ok {
-		return 0, ErrPactNotFound
-	}
-	if p.Creator != caller {
-		return 0, ErrNotCreator
+		panic("pact not found")
 	}
 	if !p.Active {
-		return 0, ErrInactive
+		panic("pact is inactive")
 	}
-	if amount <= 0 {
-		return 0, ErrAmount
+	_ = callerAddress()
+
+	cleanNote := strings.TrimSpace(note)
+	if cleanNote == "" {
+		cleanNote = "settled"
 	}
 
-	computed, remainder, err := bpsplit.ComputePayouts(amount, p.Splits)
-	if err != nil {
-		return 0, err
-	}
-
-	nextSettlementID++
-	settlements[nextSettlementID] = &Settlement{
-		ID:         nextSettlementID,
-		PactID:     pactID,
-		RecordedBy: caller,
-		Amount:     amount,
-		Remainder:  remainder,
-		Payouts:    append([]bpsplit.Payout(nil), computed...),
-	}
-	pactSettlements[pactID] = append(pactSettlements[pactID], nextSettlementID)
-	return nextSettlementID, nil
-}
-
-// GetPact returns a copy, so callers can't mutate realm state.
-func GetPact(id int) (Pact, bool) {
-	p, ok := pacts[id]
-	if !ok {
-		return Pact{}, false
-	}
-	c := *p
-	c.Splits = append([]bpsplit.Split(nil), p.Splits...)
-	return c, true
-}
-
-// GetSettlement returns a copy, so callers can't mutate realm state.
-func GetSettlement(id int) (Settlement, bool) {
-	s, ok := settlements[id]
-	if !ok {
-		return Settlement{}, false
-	}
-	c := *s
-	c.Payouts = append([]bpsplit.Payout(nil), s.Payouts...)
-	return c, true
+	pactSettlements[id] = append(pactSettlements[id], cleanNote)
+	p.Settlements = pactSettlements[id]
 }
 
 func Render(path string) string {
-	clean := strings.Trim(strings.TrimSpace(path), "/")
-	out := "# PactSplit\n\n"
-
+	clean := strings.TrimSpace(path)
 	if clean == "" {
+		var out strings.Builder
+		out.WriteString("# PactSplit\n\n")
 		if nextPactID == 0 {
-			return out + "No pacts created yet.\n"
+			out.WriteString("No pacts created yet.\n")
+			return out.String()
 		}
 		for id := 1; id <= nextPactID; id++ {
 			p, ok := pacts[id]
@@ -167,32 +120,31 @@ func Render(path string) string {
 			if p.Active {
 				status = "active"
 			}
-			out += "- #" + strconv.Itoa(p.ID) + " " + p.Title + " (" + status + ")\n"
+			out.WriteString("## #" + strconv.Itoa(p.ID) + " " + p.Title + "\n")
+			out.WriteString("- Creator: " + p.Creator + "\n")
+			out.WriteString("- Status: " + status + "\n")
+			out.WriteString("- Splits: " + strconv.Itoa(len(p.Splits)) + "\n")
+			out.WriteString("- Settlements: " + strconv.Itoa(len(pactSettlements[id])) + "\n\n")
 		}
-		return out
+		return out.String()
 	}
 
-	parts := strings.Split(clean, "/")
-	if len(parts) == 2 && parts[0] == "pact" {
-		id, err := strconv.Atoi(parts[1])
-		if err != nil {
-			return out + "Invalid pact id.\n"
-		}
+	id, err := strconv.Atoi(clean)
+	if err == nil {
 		p, ok := pacts[id]
-		if !ok {
-			return out + "Pact not found.\n"
+		if ok {
+			status := "inactive"
+			if p.Active {
+				status = "active"
+			}
+			out := "## " + p.Title + "\n\n"
+			out += "- Creator: " + p.Creator + "\n"
+			out += "- Status: " + status + "\n"
+			out += "- Splits: " + strconv.Itoa(len(p.Splits)) + "\n"
+			out += "- Settlements: " + strconv.Itoa(len(pactSettlements[id])) + "\n"
+			return out
 		}
-		status := "inactive"
-		if p.Active {
-			status = "active"
-		}
-		out += "## " + p.Title + "\n\n"
-		out += "- Creator: " + string(p.Creator) + "\n"
-		out += "- Status: " + status + "\n"
-		out += "- Splits: " + strconv.Itoa(len(p.Splits)) + "\n"
-		out += "- Settlements: " + strconv.Itoa(len(pactSettlements[id])) + "\n"
-		return out
 	}
 
-	return out + "Not found: `" + clean + "`\n"
+	return "Not found: " + clean + "\n"
 }
